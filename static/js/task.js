@@ -61,6 +61,197 @@ psiTurk.recordTrialData = function (event) {
     return originalRecordTrialData(event);
 };
 
+// =====================================================
+// HUMAN NO-RESPONSE HANDLING
+// =====================================================
+
+// Human has 10 seconds to answer.
+var robotResponseDeadlineMs = 20000;
+
+// Track the currently active question.
+var activeRobotResponse = null;
+
+// Unique identifier for each robot question.
+var robotQuestionSerial = 0;
+
+
+// Cancel the current response timeout.
+function cancelRobotResponseDeadline() {
+
+    if (activeRobotResponse !== null) {
+
+        clearTimeout(activeRobotResponse.timeoutId);
+
+        activeRobotResponse = null;
+    }
+}
+
+
+// Place cargo autonomously in the vacant berth.
+function autonomousCargoPlacement(blockedIndex, strategy) {
+
+    // blockedIndex:
+    // 0 = Berth 1 blocked
+    // 1 = Berth 2 blocked
+
+    var blocked = blockedIndex + 1;
+
+    var vacant = blocked === 1 ? 2 : 1;
+
+    var videoId = blocked === 1
+        ? "#1block_2drop"
+        : "#2block_1drop";
+
+    // Hide unanswered communication prompts.
+    $("#id_confrmdiv, #id_block, #id_wh").hide();
+
+    $("#id_truebtn, #id_falsebtn").hide();
+
+    $("#id_Berth1, #id_Berth2").hide();
+
+    $("#Berth1, #Berth2").hide();
+
+    // Disable responses to the expired question.
+    $("#id_truebtn, #id_falsebtn, " +
+      "#id_Berth1, #id_Berth2, " +
+      "#Berth1, #Berth2").off("click");
+
+    // Stop and hide the previous berth videos.
+    $("#1block, #2block, " +
+      "#1block_2drop, #2block_1drop, " +
+      "#bag_berth_1, #bag_berth_2")
+        .each(function () {
+
+            if (typeof this.pause === "function") {
+                this.pause();
+            }
+
+        })
+        .hide();
+
+    // Show the correct cargo-placement video.
+    var video = $(videoId);
+
+    video.show();
+
+    if (video.length && typeof video[0].currentTime === "number") {
+
+        try {
+            video[0].currentTime = 0;
+        } catch (error) {
+            console.warn("Unable to reset placement video:", error);
+        }
+    }
+
+    video.trigger("play");
+
+    // Record that the robot acted without human assistance.
+    psiTurk.recordTrialData({
+
+        phase: "autonomous_after_timeout",
+
+        strategy: strategy,
+
+        blocked_berth: "Berth " + blocked,
+
+        vacant_berth: "Berth " + vacant,
+
+        decision_source: "human_no_response"
+
+    });
+
+    // Record successful placement using your existing
+    // readable-data formatter.
+    psiTurk.recordTrialData({
+
+        phase: strategy === "wh"
+            ? "wh_put_bag"
+            : "yes_no_put_bag",
+
+        status: blocked === 1
+            ? "#1block_2drop"
+            : "#2block_1drop"
+
+    });
+
+    console.log(
+        "Autonomous placement completed:",
+        "Blocked Berth:", blocked,
+        "Cargo Drop:", vacant
+    );
+}
+
+
+// Start waiting for a human response.
+function startRobotResponseDeadline(
+    strategy,
+    blockedIndex,
+    questionSerial,
+    stage
+) {
+
+    cancelRobotResponseDeadline();
+
+    // Do not start a timer for an expired question.
+    if (
+        experimentEnded ||
+        questionSerial !== robotQuestionSerial
+    ) {
+        return;
+    }
+
+    var response = {
+
+        strategy: strategy,
+
+        blockedIndex: blockedIndex,
+
+        serial: questionSerial,
+
+        stage: stage,
+
+        timeoutId: null
+
+    };
+
+    activeRobotResponse = response;
+
+    response.timeoutId = startExperimentTimeout(function () {
+
+        // Ignore an obsolete or already answered question.
+        if (
+            activeRobotResponse !== response ||
+            questionSerial !== robotQuestionSerial
+        ) {
+            return;
+        }
+
+        activeRobotResponse = null;
+
+        // Record the unanswered question.
+        psiTurk.recordTrialData({
+
+            phase: strategy === "wh"
+                ? "wh_response"
+                : "Comm_yes_no",
+
+            status: "human_no_response",
+
+            blocked_berth: "Berth " + (blockedIndex + 1),
+
+            vacant_berth: "Berth " +
+                (blockedIndex === 0 ? 2 : 1),
+
+            response_stage: stage
+
+        });
+
+        // Proceed autonomously.
+        autonomousCargoPlacement(blockedIndex, strategy);
+
+    }, robotResponseDeadlineMs);
+}
+
 var mycondition = condition ;  // these two variables are passed by the psiturk server process
 var mycounterbalance = counterbalance;
 
@@ -95,7 +286,14 @@ function startExperimentTimeout(callback, delay) {
 }
 
 function stopExperimentTimers() {
+
     experimentEnded = true;
+
+    // Cancel any unanswered robot question.
+    cancelRobotResponseDeadline();
+
+    // Remove the no-response click listener.
+    $(document).off("click.robotResponseDeadline");
 
     experimentIntervals.forEach(function (id) {
         clearInterval(id);
@@ -668,6 +866,70 @@ function setSituationAwarenessScreenActive(isActive) {
     $("body").toggleClass("sa-active", isActive);
     $("#id_SA").toggle(isActive);
 }
+
+// =====================================================
+// CANCEL TIMEOUT WHEN HUMAN RESPONDS
+// =====================================================
+
+$(document)
+    .off("click.robotResponseDeadline")
+    .on(
+        "click.robotResponseDeadline",
+
+        "#id_truebtn, #id_falsebtn, " +
+        "#id_Berth1, #id_Berth2, " +
+        "#Berth1, #Berth2",
+
+        function () {
+
+            var pending = activeRobotResponse;
+
+            if (
+                !pending ||
+                pending.serial !== robotQuestionSerial
+            ) {
+                return;
+            }
+
+            // Human answered before the deadline.
+            cancelRobotResponseDeadline();
+
+            // In the Yes/No strategy, selecting No opens
+            // another question asking for a berth.
+            if (
+                this.id === "id_falsebtn" &&
+                pending.stage === "initial"
+            ) {
+
+                var strategy = pending.strategy;
+
+                var blockedIndex = pending.blockedIndex;
+
+                var serial = pending.serial;
+
+                // Allow the existing No handler to display
+                // the follow-up berth-selection options.
+                setTimeout(function () {
+
+                    if (
+                        !experimentEnded &&
+                        serial === robotQuestionSerial &&
+                        $("#id_block").length > 0 &&
+			 $("#id_block").css("display") !== "none"
+                    ) {
+
+                        startRobotResponseDeadline(
+                            strategy,
+                            blockedIndex,
+                            serial,
+                            "followup"
+                        );
+                    }
+
+                }, 0);
+            }
+        }
+    );
 
 // Existing response handlers record rewards and start the appropriate videos.
 // This delegated handler runs afterward and guarantees that the answered panel
@@ -1324,8 +1586,14 @@ var random_video;
  
 function myFunction(){
 
-$("#id_truebtn, #id_falsebtn, #id_Berth1, #id_Berth2").off("click");
+    // Cancel the previous robot response timeout.
+    cancelRobotResponseDeadline();
 
+    // Give this robot question a unique identifier.
+    var thisRobotQuestionSerial = ++robotQuestionSerial;
+
+    $("#id_truebtn, #id_falsebtn, #id_Berth1, #id_Berth2").off("click");
+    
 // Randomly select the blocked berth
 random_video = Math.floor(Math.random() * numberOfBerths);
 
@@ -1394,11 +1662,24 @@ $("#id_block").hide();
 
 myfunctionclear = startExperimentTimeout(function () {
 
-$("#id_confrmdiv").show();
-$("#id_truebtn").show();
-$("#id_falsebtn").show();
+    // Ignore delayed callbacks from an older robot question.
+    if (thisRobotQuestionSerial !== robotQuestionSerial) {
+        return;
+    }
 
-$("#id_truebtn").click(function() {
+    $("#id_confrmdiv").show();
+    $("#id_truebtn").show();
+    $("#id_falsebtn").show();
+
+    // Wait up to 10 seconds for Yes or No.
+    startRobotResponseDeadline(
+        "yes_no",
+        blockedBerthForTrial,
+        thisRobotQuestionSerial,
+        "initial"
+    );
+
+    $("#id_truebtn").click(function() {
     
 psiTurk.recordTrialData({'phase':'Comm_yes_no', 'status':'yes '});
 
@@ -1660,22 +1941,42 @@ if   (blockedBerthForTrial == 0) {
           $("#id_Berth2").show(); 
     
               $("#id_Berth1").click(function() {
-               psiTurk.recordTrialData({'phase':'yes_no_put_bag', 'status':'#bag_berth_1'}); // user incorrect
+               psiTurk.recordTrialData({
+    		'phase': 'yes_no_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 1',
+    		'vacant_berth': 'Berth 2',
+    		'human_selection': 'Berth 1',
+    		'human_response': 'incorrect',
+    		'cargo_drop': 'Berth 2',
+    		'robot_placement': 'correct',
+    		'robot_override': true
+		}); // user incorrect
                psiTurk.recordTrialData({'phase':'user', 'status':'invalid action'});
                $("#id_block").hide();
                $("#id_Berth1").hide();$("#1block").hide();
                $("#id_Berth2").hide();
-                $("#bag_berth_1").show(); //invalid pose large negative reward             
+                $("#bag_berth_1").hide(); //invalid pose large negative reward             
                  psiTurk.recordTrialData({'phase':'Reward_yes_no', 'status':'Reward -100'});
-                 $("#bag_berth_1").trigger('play');
-                 $("#1block_2drop").hide(); 
+                 $("#1block_2drop").trigger('play');
+                 $("#1block_2drop").show(); 
                  $("#bag_berth_2").hide();
 $("#2block").hide();
 $("#2block_1drop").hide() ;           
                 })
     
         $("#id_Berth2").click(function() {
-                           psiTurk.recordTrialData({'phase':'yes_no_put_bag', 'status':'#1block_2drop'}); // user correct
+                psiTurk.recordTrialData({
+    		'phase': 'yes_no_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 1',
+    		'vacant_berth': 'Berth 2',
+   		'human_selection': 'Berth 2',
+    		'human_response': 'correct',
+    		'cargo_drop': 'Berth 2',
+    		'robot_placement': 'correct',
+    		'robot_override': false
+		});
                                           psiTurk.recordTrialData({'phase':'user', 'status':'valid'});
                $("#id_block").hide();
                $("#id_Berth1").hide();
@@ -1877,7 +2178,19 @@ $("#1block_2drop").hide() ;
    
                 $("#2block_1drop").show() ; 
                 $("#2block_1drop").trigger('play');
-                psiTurk.recordTrialData({'phase':'yes_no_put_bag', 'status':'#2block_1drop'});               psiTurk.recordTrialData({'phase':'user', 'status':'valid action'});
+                psiTurk.recordTrialData({
+    		'phase': 'yes_no_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 2',
+    		'vacant_berth': 'Berth 1',
+    		'human_selection': 'Berth 1',
+    		'human_response': 'correct',
+    		'cargo_drop': 'Berth 1',
+    		'robot_placement': 'correct',
+    		'robot_override': false
+		});
+
+		psiTurk.recordTrialData({'phase':'user', 'status':'valid action'});
                  psiTurk.recordTrialData({'phase':'Reward_yes_no', 'status':'Reward +50'});                    // high positive reward       
                 $("#bag_berth_2").hide(); $("#bag_berth_1").hide();
                 })
@@ -1890,10 +2203,20 @@ $("#1block_2drop").hide() ;
 $("#1block_2drop").hide() ;
 $("#bag_berth_1").hide();     
    
-                $("#2block_1drop").hide() ;                 psiTurk.recordTrialData({'phase':'user', 'status':'invalid action'});
-                $("#bag_berth_2").show();   psiTurk.recordTrialData({'phase':'Reward_yes_no', 'status':'Reward -100'});         // large negative reward            
-                $("#bag_berth_2").trigger('play'); 
-                                psiTurk.recordTrialData({'phase':'yes_no_put_bag', 'status':'#bag_berth_2'});
+                $("#2block_1drop").show();                 psiTurk.recordTrialData({'phase':'user', 'status':'invalid action'});
+                $("#bag_berth_2").hide();   psiTurk.recordTrialData({'phase':'Reward_yes_no', 'status':'Reward -100'});         // large negative reward            
+                $("#2block_1drop").trigger('play'); 
+                psiTurk.recordTrialData({
+    		'phase': 'yes_no_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 2',
+    		'vacant_berth': 'Berth 1',
+    		'human_selection': 'Berth 2',
+    		'human_response': 'incorrect',
+    		'cargo_drop': 'Berth 1',
+    		'robot_placement': 'correct',
+    		'robot_override': true
+		});
                 })
     
     
@@ -2490,7 +2813,13 @@ var whclear;
 var random_video;   
 function whFunction(){
 
-$("#Berth1, #Berth2").off("click");
+    // Cancel the previous response deadline.
+    cancelRobotResponseDeadline();
+
+    // Give this WH question a unique identifier.
+    var thisRobotQuestionSerial = ++robotQuestionSerial;
+
+    $("#Berth1, #Berth2").off("click");
 
 // Randomly select the blocked berth
 random_video = Math.floor(Math.random() * numberOfBerths);
@@ -2556,8 +2885,20 @@ $("#id_wh").hide();
 
 whclear = startExperimentTimeout(function () {
 
-if ( wh_questions[randomQuestion_wh] == 'I think Berth1 is blocked. Where you want me to put this bag?') {
+    // Ignore callbacks belonging to previous questions.
+    if (thisRobotQuestionSerial !== robotQuestionSerial) {
+        return;
+    }
 
+    // Start the response deadline.
+    startRobotResponseDeadline(
+        "wh",
+        blockedBerthForTrial,
+        thisRobotQuestionSerial,
+        "initial"
+    );
+
+    if ( wh_questions[randomQuestion_wh] == 'I think Berth1 is blocked. Where you want me to put this bag?') {
  
           $("#id_wh").show();
           $("#Berth2").show();
@@ -2573,11 +2914,23 @@ $("#Berth1").click(function() {
                $("#id_wh").hide();$("#1block").hide();
                $("#Berth1").hide();
                $("#Berth2").hide();
-                $("#bag_berth_1").show();
-                psiTurk.recordTrialData({'phase':'wh_put_bag', 'status':'#bag_berth_1'});   psiTurk.recordTrialData({'phase':'user_wh', 'status':'invalid action'});          
+               $("#bag_berth_1").hide();
+                psiTurk.recordTrialData({
+    		'phase': 'wh_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 1',
+    		'vacant_berth': 'Berth 2',
+    		'human_selection': 'Berth 1',
+    		'human_response': 'incorrect',
+    		'cargo_drop': 'Berth 2',
+    		'robot_placement': 'correct',
+    		'robot_override': true
+		});
+
+		psiTurk.recordTrialData({'phase':'user_wh', 'status':'invalid action'});          
                 psiTurk.recordTrialData({'phase':'Reward_wh', 'status':'Reward -100'}); //invalid pose large negative reward             
-                $("#bag_berth_1").trigger('play');
-                 $("#1block_2drop").hide();  $("#2block").hide();
+                $("#1block_2drop").trigger('play');
+                 	$("#1block_2drop").show();
 $("#2block_1drop").hide() ;
 $("#bag_berth_2").hide();      
                 })
@@ -2588,7 +2941,19 @@ $("#bag_berth_2").hide();
                $("#Berth1").hide();
                $("#Berth2").hide();
                 $("#1block_2drop").show();
-                psiTurk.recordTrialData({'phase':'wh_put_bag', 'status':'#1block_2drop'}); psiTurk.recordTrialData({'phase':'user_wh', 'status':'valid action'});            
+                psiTurk.recordTrialData({
+    		'phase': 'wh_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 1',
+    		'vacant_berth': 'Berth 2',
+    		'human_selection': 'Berth 2',
+    		'human_response': 'correct',
+    		'cargo_drop': 'Berth 2',
+    		'robot_placement': 'correct',
+    		'robot_override': false
+		});
+
+		psiTurk.recordTrialData({'phase':'user_wh', 'status':'valid action'});            
                  psiTurk.recordTrialData({'phase':'Reward_wh', 'status':'Reward +50'}); //high postive reward    
                 $("#1block_2drop").trigger('play');           
                    $("#bag_berth_1").hide();  $("#2block").hide();
@@ -2630,7 +2995,19 @@ $("#3block_2drop").hide() ;
 $("#1block_2drop").hide() ;
 $("#bag_berth_1").hide();
                 $("#2block_1drop").trigger('play'); 
-                 psiTurk.recordTrialData({'phase':'wh_put_bag', 'status':'#2block_1drop'}); psiTurk.recordTrialData({'phase':'user_wh', 'status':'valid action'});            
+                psiTurk.recordTrialData({
+    		'phase': 'wh_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 2',
+    		'vacant_berth': 'Berth 1',
+    		'human_selection': 'Berth 1',
+    		'human_response': 'correct',
+    		'cargo_drop': 'Berth 1',
+    		'robot_placement': 'correct',
+    		'robot_override': false
+		});
+
+		psiTurk.recordTrialData({'phase':'user_wh', 'status':'valid action'});            
                 psiTurk.recordTrialData({'phase':'Reward_wh', 'status':'Reward +50'});   // high positive reward       
                 $("#bag_berth_2").hide();
                 })
@@ -2640,13 +3017,25 @@ $("#bag_berth_1").hide();
                $("#id_wh").hide();
                $("#Berth1").hide();$("#2block").hide();
                $("#Berth2").hide();
-                $("#2block_1drop").hide() ;  $("#1block").hide();
+               $("#2block_1drop").show();  $("#1block").hide();
 
 $("#1block_2drop").hide() ;$("#bag_berth_1").hide();
-                $("#bag_berth_2").show();
-                psiTurk.recordTrialData({'phase':'wh_put_bag', 'status':'#bag_berth_2'});   psiTurk.recordTrialData({'phase':'user_wh', 'status':'invalid action'});          
+                $("#bag_berth_2").hide();
+                psiTurk.recordTrialData({
+    		'phase': 'wh_put_bag',
+    		'status': 'valid_placement',
+    		'blocked_berth': 'Berth 2',
+    		'vacant_berth': 'Berth 1',
+    		'human_selection': 'Berth 2',
+    		'human_response': 'incorrect',
+    		'cargo_drop': 'Berth 1',
+    		'robot_placement': 'correct',
+    		'robot_override': true
+		});
+
+		psiTurk.recordTrialData({'phase':'user_wh', 'status':'invalid action'});          
                 psiTurk.recordTrialData({'phase':'Reward_wh', 'status':'Reward -100'});  // large negative reward            
-                $("#bag_berth_2").trigger('play');
+                $("#2block_1drop").trigger('play');
                 })
     
     
@@ -2805,21 +3194,49 @@ $("#3block_2drop").hide() ;
 $("#1block_2drop").hide() ;
                 $("#2block_1drop").show() ; 
                 $("#2block_1drop").trigger('play'); psiTurk.recordTrialData({'phase':'Reward_wh', 'status':'Reward +50'});                  // high positive reward       
-                $("#bag_berth_2").hide(); psiTurk.recordTrialData({'phase':'wh_put_bag', 'status':'#2block_1drop'});psiTurk.recordTrialData({'phase':'user_wh', 'status':'valid action'});  
+                $("#bag_berth_2").hide(); psiTurk.recordTrialData({'phase': 'wh_put_bag','status': 'valid_placement','blocked_berth': 'Berth 2','vacant_berth': 'Berth 1','human_selection': 'Berth 1','human_response': 'correct','cargo_drop': 'Berth 1','robot_placement': 'correct','robot_override': false}); psiTurk.recordTrialData({'phase':'user_wh', 'status':'valid action'});  
                 $("#bag_berth_1").hide(); 
                 })
     
-        $("#Berth2").click(function() {
-           
-               $("#id_wh").hide();
-               $("#Berth1").hide();$("#2block").hide();
-               $("#Berth2").hide();
-                $("#1block").hide();
-$("#1block_2drop").hide() ; $("#bag_berth_1").hide(); 
-                $("#2block_1drop").hide() ;  
-                $("#bag_berth_2").show();  psiTurk.recordTrialData({'phase':'Reward_wh', 'status':'Reward -100'});          // large negative reward            
-                $("#bag_berth_2").trigger('play'); psiTurk.recordTrialData({'phase':'wh_put_bag', 'status':'#bag_berth_2'}); psiTurk.recordTrialData({'phase':'user_wh', 'status':'invalid action'});  
-                })
+$("#Berth2").click(function() {
+
+    $("#id_wh").hide();
+    $("#Berth1").hide();
+    $("#Berth2").hide();
+
+    $("#2block").hide();
+    $("#1block").hide();
+    $("#1block_2drop").hide();
+    $("#bag_berth_1").hide();
+    $("#bag_berth_2").hide();
+
+    // Robot overrides the incorrect human suggestion
+    $("#2block_1drop").show();
+
+    psiTurk.recordTrialData({
+        'phase': 'wh_put_bag',
+        'status': 'valid_placement',
+        'blocked_berth': 'Berth 2',
+        'vacant_berth': 'Berth 1',
+        'human_selection': 'Berth 2',
+        'human_response': 'incorrect',
+        'cargo_drop': 'Berth 1',
+        'robot_placement': 'correct',
+        'robot_override': true
+    });
+
+    psiTurk.recordTrialData({
+        'phase': 'user_wh',
+        'status': 'invalid action'
+    });
+
+    psiTurk.recordTrialData({
+        'phase': 'Reward_wh',
+        'status': 'Reward -100'
+    });
+
+    $("#2block_1drop").trigger('play');
+})
     
     
    /*     $("#Berth3").click(function() {
