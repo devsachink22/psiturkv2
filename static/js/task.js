@@ -65,7 +65,7 @@ psiTurk.recordTrialData = function (event) {
 // HUMAN NO-RESPONSE HANDLING
 // =====================================================
 
-// Human has 10 seconds to answer.
+// Human has 20 seconds to answer.
 var robotResponseDeadlineMs = 20000;
 
 // Track the currently active question.
