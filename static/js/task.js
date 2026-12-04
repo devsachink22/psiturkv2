@@ -1671,7 +1671,7 @@ myfunctionclear = startExperimentTimeout(function () {
     $("#id_truebtn").show();
     $("#id_falsebtn").show();
 
-    // Wait up to 10 seconds for Yes or No.
+    // Wait up to 20 seconds for Yes or No.
     startRobotResponseDeadline(
         "yes_no",
         blockedBerthForTrial,
